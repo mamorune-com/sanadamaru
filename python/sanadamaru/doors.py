@@ -9,6 +9,7 @@ Rules for writing door contents (docs/en/lines.md):
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import dataclass
@@ -150,6 +151,58 @@ def _actuator_env(key: KeyMaker) -> str:
     }, indent=2) + "\n"
 
 
+def _aws_credentials(key: KeyMaker) -> str:
+    # The values use your own key prefix, never AWS's real format (rule 4 in docs/en/lines.md)
+    return (
+        "[default]\n"
+        f"aws_access_key_id = {key('access')}\n"
+        f"aws_secret_access_key = {key('secret')}\n"
+        "region = us-east-1\n"
+    )
+
+
+def _npmrc(key: KeyMaker) -> str:
+    return (
+        "registry=https://npm.internal/\n"
+        f"//npm.internal/:_authToken={key('token')}\n"
+        "always-auth=true\n"
+    )
+
+
+def _sftp_json(key: KeyMaker) -> str:
+    return json.dumps({
+        "name": "production",
+        "host": "10.20.0.30",
+        "protocol": "sftp",
+        "port": 22,
+        "username": "deploy",
+        "password": key("password"),
+        "remotePath": "/var/www/web",
+        "uploadOnSave": False,
+    }, indent=4) + "\n"
+
+
+def _docker_config(key: KeyMaker) -> str:
+    auth = base64.b64encode(f"ci:{key('registry')}".encode("utf-8")).decode("ascii")
+    return json.dumps({"auths": {"registry.internal": {"auth": auth}}}, indent=2) + "\n"
+
+
+def _compose(key: KeyMaker) -> str:
+    return (
+        "services:\n"
+        "  web:\n"
+        "    image: registry.internal/web:latest\n"
+        "    environment:\n"
+        "      DATABASE_URL: postgres://web@db:5432/web\n"
+        f"      SECRET_KEY: {key('secret')}\n"
+        "  db:\n"
+        "    image: postgres:16\n"
+        "    environment:\n"
+        "      POSTGRES_USER: web\n"
+        f"      POSTGRES_PASSWORD: {key('db')}\n"
+    )
+
+
 def default_doors() -> Dict[str, Door]:
     """The default doors (path -> door). Returns a new dict on every call, so you can add or remove doors freely.
 
@@ -163,6 +216,11 @@ def default_doors() -> Dict[str, Door]:
     wpc = Door("wpconfig", TEXT, _wp_config)
     sql = Door("sql", TEXT, _sql_dump)
     act = Door("actuator", JSON, _actuator_env)
+    aws = Door("aws", TEXT, _aws_credentials)
+    npm = Door("npmrc", TEXT, _npmrc)
+    sftp = Door("sftp", JSON, _sftp_json)
+    docker = Door("docker", JSON, _docker_config)
+    compose = Door("compose", TEXT, _compose)
     return {
         "/.env": env,
         "/.env.local": env,
@@ -173,6 +231,9 @@ def default_doors() -> Dict[str, Door]:
         "/.env.old": env,
         "/.env.dev": env,
         "/.env.save": env,
+        "/.env.staging": env,
+        "/.env.development": env,
+        "/.env.test": env,
         # Scanners also try .env under common app folders
         "/api/.env": env,
         "/app/.env": env,
@@ -191,4 +252,10 @@ def default_doors() -> Dict[str, Door]:
         "/db.sql": sql,
         "/dump.sql": sql,
         "/actuator/env": act,
+        # Cloud, package and deployment credentials that scanners look for next to .env
+        "/.aws/credentials": aws,
+        "/.npmrc": npm,
+        "/.vscode/sftp.json": sftp,
+        "/.docker/config.json": docker,
+        "/docker-compose.yml": compose,
     }

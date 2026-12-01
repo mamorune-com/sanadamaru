@@ -41,7 +41,7 @@ def test_door_returns_fake_page_and_records():
 
 def test_real_pages_pass_through():
     c = make()
-    for path in ("/", "/api/users", "/login", "/.envx", "/.ENV", "/static/app.js"):
+    for path in ("/", "/api/users", "/login", "/.envx", "/.env.example", "/static/app.js"):
         assert ask(c, path) is None, path
     assert c.report()["total"] == {"door": 0, "bait_key": 0}
 

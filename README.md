@@ -39,10 +39,10 @@ The bait keys tell you one step more. If someone takes a key from a decoy file a
 
 | Defense | What happens |
 |---|---|
-| Decoy doors | 26 paths that scanners commonly probe (`/.env`, `/.git/config`, `/wp-login.php`, `*.sql`, `/actuator/env` and more) return plausible, entirely fake content. Every hit is recorded. |
+| Decoy doors | 34 paths that scanners commonly probe (`/.env`, `/.git/config`, `/.aws/credentials`, `/wp-login.php`, `*.sql`, `/actuator/env` and more) return plausible, entirely fake content, whatever the letter case. Every hit is recorded. |
 | Marked bait keys | Each door contains fake keys, one per door and per field. If a bait key is presented later (in `Authorization`, `X-API-Key`, the query string and so on), the request is refused with 403 and you learn which kind of door (its marker) and which field it was taken from. Doors of the same kind share a marker, so a key from `/.env` and one from `/.env.production` look the same. |
 | Records and alerts | Only the time, door, marker, source address and the start of the user agent are kept, in memory, with hard caps. Alerts are limited to one per door (marker) per hour. |
-| Blocking (opt-in) | When enabled, a source that touched a door is refused for a while (24 hours by default). Health checks and emergency endpoints are never blocked. |
+| Blocking (opt-in) | When enabled, a source that touched a door is refused for a while (24 hours by default). Anyone who presents a bait key in a header is blocked, whatever they claim to be. Health checks and emergency endpoints are never blocked. |
 
 ## Lines it never crosses
 
@@ -106,6 +106,8 @@ Django is covered in [docs/en/deploy.md](docs/en/deploy.md). Working examples li
 | `SANADAMARU_TRUSTED_PROXIES` | | Address ranges of your proxies, comma-separated (for example `10.0.0.0/8`). Forwarding headers are only read when the request arrives from one of these. |
 | `SANADAMARU_LOG_PER_MINUTE` | `60` | Maximum WARNING log lines per minute. Lines over the limit are counted and reported on the next line. |
 | `SANADAMARU_NEVER_BLOCK` | | Paths that are never blocked, comma-separated. `/health` is always included. |
+| `SANADAMARU_BROWSER_STRIKES` | `2` | A source with no browser marks that only names itself a browser (`Mozilla/…`) is spared on its first door and blocked once it touches this many different doors within 10 minutes. `0` never blocks such sources. |
+| `SANADAMARU_RANGE_BAN` | `0` | Off by default. Set to 2 or more to block a whole range (IPv4 /24, IPv6 /64) once that many addresses in it have been blocked. Use it only when your client addresses are confirmed correct, since it can catch neighbours on the same network. |
 | `SANADAMARU_KEY_PREFIX` | `app_live_` | Prefix for the bait keys. Make it look like your own service's keys. Other companies' key formats are refused at startup. |
 
 ### Reading the records
@@ -125,7 +127,7 @@ The worst thing a blocker can do is lock out people who did nothing wrong. Befor
 - A load balancer behind Cloudflare (Render, for example): `x-forwarded-for` with `SANADAMARU_TRUSTED_HOPS=2`
 - Nothing in front: `direct`
 
-As a safety net, Cloudflare's own addresses and non-public addresses (internal networks, load balancers and so on) are never blocked, whatever the setting. Forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`) are only read when they come from a trusted proxy. Requests made by a web page, such as `<img src=".../.env">` embedded on someone else's site, are recorded but never blocked, because the visitor did not choose to make them.
+As a safety net, Cloudflare's own addresses and non-public addresses (internal networks, load balancers and so on) are never blocked, whatever the setting. Forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`) are only read when they come from a trusted proxy. Requests made by a web page, such as `<img src=".../.env">` embedded on someone else's site, are recorded but not blocked, because the visitor did not choose to make them. Tools that borrow a browser's name without the marks a real browser sends are blocked on their second different door.
 
 ## Stage 2 (the tarpit): looking for collaborators
 
@@ -137,6 +139,7 @@ A maze costs the defender something too, and it has to stay inside the lines abo
 
 - It cannot see attacks that go straight for your real endpoints without probing a door. It does not replace authentication, authorization or input validation.
 - The decoy paths are well known. An attacker who knows about sanadamaru can avoid them. The bait keys, however, are unique to each installation.
+- Blocking is by address. An attacker with many addresses can come back from a new one. `SANADAMARU_RANGE_BAN` narrows this for addresses that cluster in one network, but cannot stop a spread-out botnet.
 - By default, records and blocks live in memory only. They are lost on restart and are not shared between processes or servers. Pass a `store` to keep them elsewhere ([how-it-works](docs/en/how-it-works.md#keeping-records-and-blocks-outside-memory-store)).
 
 ## Documentation

@@ -143,3 +143,31 @@ def prefix(ip: Optional[str]) -> str:
         return f"{o[0]}.{o[1]}.x.x"
     net = ipaddress.ip_network(f"{a}/32", strict=False)
     return f"{net.network_address}/32"
+
+
+RANGE_V4 = 24   # the range a group of addresses is blocked by (IPv4): addresses that share the first three octets
+RANGE_V6 = 64   # IPv6: one /64 is usually one home or one phone, and changing addresses inside it costs nothing
+
+
+def range_of(ip: Optional[str]) -> str:
+    """The range an address belongs to when blocking by range (`203.0.113.0/24`, `2001:db8:1:2::/64`). Empty if unreadable."""
+    a = parse(ip)
+    if a is None:
+        return ""
+    bits = RANGE_V4 if a.version == 4 else RANGE_V6
+    return str(ipaddress.ip_network(f"{a}/{bits}", strict=False))
+
+
+def range_banable(net: str, trusted_proxies: Sequence[_Network] = ()) -> bool:
+    """Whether a whole range may be blocked: public, and it does not touch Cloudflare or your own proxies."""
+    try:
+        n = ipaddress.ip_network(net, strict=True)
+    except ValueError:
+        return False
+    first, last = n.network_address, n.broadcast_address
+    if not (first.is_global and last.is_global) or first.is_multicast:
+        return False
+    for other in tuple(CLOUDFLARE_NETWORKS) + tuple(trusted_proxies):
+        if other.version == n.version and n.overlaps(other):
+            return False
+    return True
