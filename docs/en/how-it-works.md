@@ -15,7 +15,7 @@ The core of sanadamaru is `Castle.check` ([python/sanadamaru/castle.py](../../py
 
 ## Decoy doors
 
-- Paths are normalized before comparison: `//` becomes `/` and a trailing `/` is removed. Matching is case-sensitive.
+- Paths are normalized before comparison: `//` becomes `/` and a trailing `/` is removed. Letter case is ignored (`/.ENV` is the `/.env` door; records keep the path as requested, and the counts use the door as written).
 - The content is generated once at startup and the same content is returned every time, because a real config file does not change between reads.
 - The response headers are `Content-Type`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. If a cache in between kept the content, later probes would never reach the records, so caching is disabled.
 - HEAD requests get the length only, with no body.
@@ -53,7 +53,10 @@ bait key = prefix (key_prefix) + first 32 hex characters of HMAC-SHA256(secret, 
 - Blocks expire (24 hours by default) and lift automatically.
 - The number of blocked addresses is capped (10,000 by default), so an attacker rotating addresses cannot exhaust your memory.
 - Never blocked: Cloudflare's own addresses, non-public addresses (internal, home, CGNAT, loopback, documentation ranges and so on) and unreadable addresses.
-- Requests made by a page are not blocked: when `Sec-Fetch-Site` is anything other than `none` (cross-site, same-site, same-origin), when `Referer` or `Origin` is present, or when there are no marks at all and the user agent identifies itself as a browser (`Mozilla/…`), because http:// addresses and `referrerpolicy="no-referrer"` can strip the marks. With `Sec-Fetch-Site: none` (the address was typed in) the source is blocked. Such requests are recorded with `from_page`.
+- Requests made by a page are not blocked: when `Sec-Fetch-Site` is anything other than `none` (cross-site, same-site, same-origin), or when `Referer` or `Origin` is present. With `Sec-Fetch-Site: none` (the address was typed in) the source is blocked. Such requests are recorded with `from_page`.
+- No marks at all, but the user agent names itself a browser (`Mozilla/…`): http:// addresses and `referrerpolicy="no-referrer"` can strip the marks, so the first door is spared (recorded with `from_page`). Tools that only borrow a browser's name look the same, so once the same source touches `browser_strikes` different doors (2 by default) within 10 minutes, it is blocked. A page load does not walk through several decoy doors by accident. `browser_strikes=0` restores the old rule (never blocked).
+- A bait key presented in a header (`Authorization`, `X-API-Key` and so on, including Basic auth) blocks the source whatever it claims to be. A page on another site can only add these headers with a CORS request, which always carries `Origin` or a cross-site `Sec-Fetch-Site`; only such requests are spared. A bait key in the query string follows the door rules above.
+- Range blocking (`range_ban`, off by default): set it to 2 or more and, once that many addresses in one range (IPv4 /24, IPv6 /64) are blocked, the whole range is blocked for `ban_seconds`. Ranges that touch Cloudflare, your `trusted_proxies` or non-public addresses are never blocked. Records show the range in `banned_range`, and `report()` counts `banned_ranges_now`. With a `store`, the range is passed to `ban()` and `ban_until()` as a plain string such as `203.0.113.0/24`.
 
 ## Records and alerts
 
@@ -65,7 +68,7 @@ bait key = prefix (key_prefix) + first 32 hex characters of HMAC-SHA256(secret, 
 | `by_door` | Hits per door |
 | `bait_key_by_marker` | Bait key uses per marker |
 | `sources` | Number of distinct sources in recent records |
-| `banned_now`, `blocked` | Sources blocked right now, and requests refused by blocking |
+| `banned_now`, `banned_ranges_now`, `blocked` | Sources and ranges blocked right now, and requests refused by blocking |
 | `log_lines_not_written` | Log lines skipped because of the per-minute limit |
 | `recent` | The 50 most recent records, newest first |
 

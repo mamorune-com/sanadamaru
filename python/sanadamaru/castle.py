@@ -77,6 +77,33 @@ def _clean(value: object, limit: int) -> str:
     return "".join("?" if _unsafe(ch) else ch for ch in text)
 
 
+_STRIKE_WINDOW = 600.0       # seconds in which an unmarked browser-named source's door hits are counted (browser_strikes)
+
+
+def _page_signal(headers: Mapping[str, str]) -> str:
+    """What the browser's marks say about where a request came from.
+
+    "page": the browser marked it as loaded by a page (Sec-Fetch-Site other than none, Referer or Origin).
+    "typed": Sec-Fetch-Site is none, so the address was typed in or opened from a bookmark (a page cannot produce this).
+    "ua": no marks at all, but the user agent names itself a browser (`Mozilla/…`). See _from_web_page.
+    "": no marks and no browser name (curl, scripts and so on).
+    """
+    site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if site and site != "none":
+        return "page"
+    if headers.get("referer") or headers.get("origin"):
+        return "page"
+    if site == "none":
+        return "typed"
+    return "ua" if (headers.get("user-agent") or "").lstrip().lower().startswith("mozilla/") else ""
+
+
+def _cross_origin(headers: Mapping[str, str]) -> bool:
+    """Whether a request was sent by a page on another site. Such requests always carry Origin or a cross-site Sec-Fetch-Site."""
+    site = (headers.get("sec-fetch-site") or "").strip().lower()
+    return site in ("cross-site", "same-site") or bool(headers.get("origin"))
+
+
 def _from_web_page(headers: Mapping[str, str]) -> bool:
     """Whether a request may have come from something embedded in a page (someone else's or your own).
 
@@ -88,14 +115,7 @@ def _from_web_page(headers: Mapping[str, str]) -> bool:
     we cannot rule out a page load, and the source is not blocked. Tools that fake a browser user agent escape blocking,
     but are still recorded. We choose not to catch uninvolved visitors (rule 5 in docs/en/lines.md).
     """
-    site = (headers.get("sec-fetch-site") or "").strip().lower()
-    if site and site != "none":
-        return True
-    if headers.get("referer") or headers.get("origin"):
-        return True
-    if site == "none":
-        return False                     # typed in or opened from a bookmark (a page cannot produce this)
-    return (headers.get("user-agent") or "").lstrip().lower().startswith("mozilla/")
+    return _page_signal(headers) in ("page", "ua")
 
 
 def _norm(path: str) -> str:
@@ -128,6 +148,8 @@ class Store(Protocol):
     - ban(ip, until): called when a source is blocked. until is the expiry in epoch seconds.
     - ban_until(ip): the expiry for a source blocked elsewhere, or None. Only asked about addresses that may be
       blocked (never Cloudflare's own or non-public addresses), and only when blocking is on.
+    With range_ban on, ban() and ban_until() are also called with a range such as "203.0.113.0/24" or
+    "2001:db8:1:2::/64". Keep it as a plain string key, like an address.
 
     If a store raises, sanadamaru logs a warning and carries on from memory. A failing store never blocks anyone.
     """
@@ -164,6 +186,8 @@ class Castle:
         ban_max: int = 10000,
         log_per_minute: int = 60,
         store: Optional[Store] = None,
+        browser_strikes: int = 2,
+        range_ban: int = 0,
     ) -> None:
         # Refuse to start with a wrong setting (finding out after it runs could catch uninvolved people)
         if client_ip not in CLIENT_IP_MODES:
@@ -178,6 +202,8 @@ class Castle:
                                  "Make it look like your own service's keys (see rule 4 in docs/en/lines.md)")
         if int(ban_seconds) <= 0 or int(log_max) <= 0 or int(ban_max) <= 0 or int(log_per_minute) <= 0:
             raise ValueError("ban_seconds, log_max, ban_max and log_per_minute must be 1 or more")
+        if int(browser_strikes) < 0 or int(range_ban) < 0 or int(range_ban) == 1:
+            raise ValueError("browser_strikes must be 0 or more, and range_ban 0 (off) or 2 or more")
         if isinstance(trusted_proxies, str):
             raise ValueError("trusted_proxies must be a list of ranges (for example [\"10.0.0.0/8\"])")
         proxies = netaddr.networks(trusted_proxies)
@@ -217,6 +243,11 @@ class Castle:
         self._log: Deque[dict] = deque(maxlen=int(log_max))
         self._ban_max = int(ban_max)
         self._banned: Dict[str, float] = {}                 # source address -> block expiry (epoch seconds)
+        self.browser_strikes = int(browser_strikes)
+        self._strikes: Dict[str, Tuple[float, frozenset]] = {}   # unmarked browser-named source -> (first hit, door paths)
+        self.range_ban = int(range_ban)
+        self._range_members: Dict[str, Dict[str, float]] = {}    # range -> {blocked address in it: expiry}
+        self._banned_ranges: Dict[str, float] = {}               # range -> block expiry
         self._alert_last: Dict[Tuple[str, str], float] = {}
         self._totals = {"door": 0, "bait_key": 0}
         self._by_door: Dict[str, int] = {}
@@ -230,7 +261,7 @@ class Castle:
         self._warned_unknown_ip = False
         self._keys: Dict[str, Tuple[str, str]] = {}        # bait key -> (marker, field)
         self._key_pattern = re.compile(re.escape(key_prefix) + "[0-9a-f]{%d}" % _TOKEN_HEX)
-        self._doors: Dict[str, Tuple[str, Reply]] = {}     # normalized path -> (marker, reply)
+        self._doors: Dict[str, Tuple[str, Reply, str]] = {}   # lowercased path -> (marker, reply, path as written)
         for path, door in (default_doors() if doors is None else doors).items():
             self._add_door(path, door)
 
@@ -243,7 +274,8 @@ class Castle:
 
         SANADAMARU_SECRET, SANADAMARU_BAN (1 = on), SANADAMARU_BAN_SECONDS, SANADAMARU_CLIENT_IP,
         SANADAMARU_TRUSTED_HOPS, SANADAMARU_TRUSTED_PROXIES (comma-separated ranges), SANADAMARU_KEY_PREFIX,
-        SANADAMARU_NEVER_BLOCK (comma-separated, added to /health), SANADAMARU_LOG_PER_MINUTE
+        SANADAMARU_NEVER_BLOCK (comma-separated, added to /health), SANADAMARU_LOG_PER_MINUTE,
+        SANADAMARU_BROWSER_STRIKES, SANADAMARU_RANGE_BAN
         """
         env = os.environ if environ is None else environ
         kw: dict = {}
@@ -261,6 +293,10 @@ class Castle:
             kw["trusted_proxies"] = tuple(p.strip() for p in env["SANADAMARU_TRUSTED_PROXIES"].split(",") if p.strip())
         if env.get("SANADAMARU_LOG_PER_MINUTE"):
             kw["log_per_minute"] = int(env["SANADAMARU_LOG_PER_MINUTE"])
+        if env.get("SANADAMARU_BROWSER_STRIKES"):
+            kw["browser_strikes"] = int(env["SANADAMARU_BROWSER_STRIKES"])
+        if env.get("SANADAMARU_RANGE_BAN"):
+            kw["range_ban"] = int(env["SANADAMARU_RANGE_BAN"])
         if env.get("SANADAMARU_KEY_PREFIX"):
             kw["key_prefix"] = env["SANADAMARU_KEY_PREFIX"].strip()
         if env.get("SANADAMARU_NEVER_BLOCK"):
@@ -283,10 +319,13 @@ class Castle:
             raise ValueError("\"/\" cannot be a door (every user would touch it)")
         if _under(p, self.never_block):
             raise ValueError(f"door {path} overlaps a never_block path")
+        if p.lower() in self._doors and self._doors[p.lower()][2] != p:
+            raise ValueError(f"door {path} differs from another door only in letter case (doors ignore case)")
         body = door.template(self._key_maker(door.marker))
         if not isinstance(body, str):
             raise TypeError(f"the template of the door for {path!r} must return a string")
-        self._doors[p] = (door.marker, Reply(200, door.content_type, body.encode("utf-8"), _DOOR_HEADERS))
+        # doors match whatever the letter case (/.ENV is the same door as /.env)
+        self._doors[p.lower()] = (door.marker, Reply(200, door.content_type, body.encode("utf-8"), _DOOR_HEADERS), p)
 
     def _key_maker(self, marker: str) -> Callable[..., str]:
         def key(slot: str = "key") -> str:
@@ -310,7 +349,7 @@ class Castle:
     @property
     def doors(self) -> List[Tuple[str, str]]:
         """List of (path, marker) pairs."""
-        return sorted((p, m) for p, (m, _) in self._doors.items())
+        return sorted((p, m) for m, _, p in self._doors.values())
 
     # ------------------------------------------------------------------
     # Checking one request
@@ -344,45 +383,47 @@ class Castle:
             with self._lock:
                 self._blocked += 1
             return FORBIDDEN
-        door = self._doors.get(p)
+        door = self._doors.get(p.lower())
         if door is not None:
-            marker, reply = door
-            self._record("door", path, p, marker, "", ip, headers, method, now)
+            marker, reply, canonical = door
+            self._record("door", path, canonical, marker, "", ip, headers, method, now)
             return reply
         hit = self._find_key(headers, query)
         if hit is not None:
-            marker, slot = hit
-            self._record("bait_key", path, p, marker, slot, ip, headers, method, now)
+            marker, slot, where = hit
+            self._record("bait_key", path, p, marker, slot, ip, headers, method, now, where)
             return None if lifeline else FORBIDDEN
         return None
 
-    def _find_key(self, headers: Mapping[str, str], query: str) -> Optional[Tuple[str, str]]:
-        values = [v for v in (headers.get(name) for name in self.key_headers) if v]
+    def _find_key(self, headers: Mapping[str, str], query: str) -> Optional[Tuple[str, str, str]]:
+        """Find a bait key. Returns (marker, field, where), where is "header" or "query"."""
+        values = [("header", v) for v in (headers.get(name) for name in self.key_headers) if v]
         auth = headers.get("authorization") or ""
         if "authorization" in self.key_headers and auth[:6].lower() == "basic ":
             raw = auth[6:].strip()[:_SCAN_LIMIT]
             raw += "=" * (-len(raw) % 4)
             try:
-                values.append(base64.b64decode(raw).decode("utf-8", "replace"))
+                values.append(("header", base64.b64decode(raw).decode("utf-8", "replace")))
             except (binascii.Error, ValueError):
                 pass
         if query:
-            values.append(unquote_plus(query[:_SCAN_LIMIT]))
-        for value in values:
+            values.append(("query", unquote_plus(query[:_SCAN_LIMIT])))
+        for where, value in values:
             value = value[:_SCAN_LIMIT]
             if self.key_prefix not in value:
                 continue
             for m in self._key_pattern.finditer(value):
                 hit = self._keys.get(m.group(0))
                 if hit is not None:
-                    return hit
+                    return hit[0], hit[1], where
         return None
 
     # ------------------------------------------------------------------
     # Records, alerts and blocking
     # ------------------------------------------------------------------
     def _record(self, kind: str, raw_path: str, path: str, marker: str, slot: str, ip: str,
-                headers: Mapping[str, str], method: str, now: float) -> dict:
+                headers: Mapping[str, str], method: str, now: float, where: str = "") -> dict:
+        signal = _page_signal(headers)
         event = {
             "at": int(now),
             "kind": kind,
@@ -393,16 +434,21 @@ class Castle:
             "ip": ip,
             "ip_prefix": netaddr.prefix(ip),
             "ua": _clean(headers.get("user-agent"), 120),
-            "from_page": _from_web_page(headers),
+            "from_page": signal in ("page", "ua"),
             "banned": False,
+            "banned_range": "",
         }
         ban_until: Optional[float] = None
+        range_until: Optional[float] = None
         with self._lock:
             # A load embedded in a page is not necessarily the visitor's own action, so do not block it (rule 5 in docs/en/lines.md)
-            if self.ban and netaddr.banable(ip) and not event["from_page"]:
+            if self.ban and netaddr.banable(ip) and self._deliberate_locked(kind, where, signal, headers, ip, path, now):
                 event["banned"] = self._ban_locked(ip, now)
                 if event["banned"]:
                     ban_until = self._banned[ip]
+                    event["banned_range"] = self._range_ban_locked(ip, now)
+                    if event["banned_range"]:
+                        range_until = self._banned_ranges[event["banned_range"]]
             self._log.append(event)
             self._totals[kind] += 1
             if kind == "door":
@@ -414,12 +460,15 @@ class Castle:
             logger.warning("[sanadamaru] %s path=%s marker=%s%s from=%s%s%s%s", kind, event["path"], marker,
                            f" slot={slot}" if slot else "", event["ip_prefix"] or "?",
                            " from_page" if event["from_page"] else "",
-                           " banned" if event["banned"] else "",
+                           (" banned range=" + event["banned_range"]) if event["banned_range"]
+                           else (" banned" if event["banned"] else ""),
                            f" (+{skipped} not logged)" if skipped else "")
         if self.store is not None:
             self._call_store("save_event", dict(event))
             if ban_until is not None:
                 self._call_store("ban", ip, ban_until)
+            if range_until is not None:
+                self._call_store("ban", event["banned_range"], range_until)
         self._maybe_alert(event, now)
         return event
 
@@ -467,6 +516,70 @@ class Castle:
         except Exception as e:   # a failed alert never stops the defense
             logger.warning("[sanadamaru] failed to send an alert: %s", type(e).__name__)
 
+    def _deliberate_locked(self, kind: str, where: str, signal: str, headers: Mapping[str, str],
+                           ip: str, path: str, now: float) -> bool:
+        """Whether this hit was the source's own choice, so the source may be blocked (rule 5 in docs/en/lines.md).
+
+        - A bait key sent in a header (Authorization, X-API-Key and so on) was put there on purpose. A page on another
+          site cannot add these headers without the browser marking the request (Origin or a cross-site Sec-Fetch-Site),
+          so only such marked requests are spared. Bait keys in the query string follow the rules for doors below.
+        - The browser marked the request as loaded by a page: not deliberate.
+        - No marks, but the user agent names itself a browser: a page on an http:// address with no referrer can look
+          like this, but tools that only borrow a browser's name do too. One door is spared; touching browser_strikes
+          different doors within 10 minutes is not something a page load does by accident, so the source is blocked.
+        - Anything else (typed in, curl, scripts): deliberate.
+        """
+        if kind == "bait_key" and where == "header":
+            return not _cross_origin(headers)
+        if signal == "page":
+            return False
+        if signal != "ua":
+            return True
+        if self.browser_strikes <= 0:
+            return False
+        first, paths = self._strikes.get(ip, (now, frozenset()))
+        if now - first > _STRIKE_WINDOW or now < first:
+            first, paths = now, frozenset()
+        paths = paths | {path}
+        if len(paths) >= self.browser_strikes:
+            self._strikes.pop(ip, None)
+            return True
+        if ip not in self._strikes and len(self._strikes) >= self._ban_max:
+            for k in [k for k, (t, _) in self._strikes.items() if now - t > _STRIKE_WINDOW]:
+                del self._strikes[k]
+            if len(self._strikes) >= self._ban_max:
+                return False   # rotating addresses cannot exhaust memory; when full, nobody is blocked by this rule
+        self._strikes[ip] = (first, paths)
+        return False
+
+    def _range_ban_locked(self, ip: str, now: float) -> str:
+        """After blocking ip, block its whole range if range_ban addresses in it are now blocked. Returns the range, or ""."""
+        if self.range_ban < 2:
+            return ""
+        net = netaddr.range_of(ip)
+        if not net or not netaddr.range_banable(net, self.trusted_proxies):
+            return ""
+        members = self._range_members.get(net)
+        if members is None:
+            if len(self._range_members) >= self._ban_max:
+                for k in [k for k, m in self._range_members.items() if all(t <= now for t in m.values())]:
+                    del self._range_members[k]
+                if len(self._range_members) >= self._ban_max:
+                    return ""
+            members = self._range_members[net] = {}
+        for k in [k for k, t in members.items() if t <= now]:
+            del members[k]
+        members[ip] = now + self.ban_seconds
+        if len(members) < self.range_ban:
+            return ""
+        if net not in self._banned_ranges and len(self._banned_ranges) >= self._ban_max:
+            for k in [k for k, t in self._banned_ranges.items() if t <= now]:
+                del self._banned_ranges[k]
+            if len(self._banned_ranges) >= self._ban_max:
+                return ""
+        self._banned_ranges[net] = now + self.ban_seconds
+        return net
+
     def _ban_locked(self, ip: str, now: float) -> bool:
         if ip not in self._banned and len(self._banned) >= self._ban_max:
             for k in [k for k, t in self._banned.items() if t <= now]:
@@ -479,21 +592,34 @@ class Castle:
     def _is_banned(self, ip: str, now: float) -> bool:
         if not ip:
             return False
+        net = netaddr.range_of(ip) if self.range_ban >= 2 else ""
         with self._lock:
             until = self._banned.get(ip)
             if until is not None:
                 if until > now:
                     return True
                 del self._banned[ip]
+            if net:
+                until = self._banned_ranges.get(net)
+                if until is not None:
+                    if until > now:
+                        return True
+                    del self._banned_ranges[net]
         if self.store is None or not netaddr.banable(ip):
             return False
-        shared = self._call_store("ban_until", ip)
+        if self._shared_ban(ip, now, self._banned):
+            return True
+        return bool(net) and netaddr.range_banable(net, self.trusted_proxies) and self._shared_ban(net, now, self._banned_ranges)
+
+    def _shared_ban(self, key: str, now: float, cache: Dict[str, float]) -> bool:
+        """Ask the store whether key (an address or a range) is blocked elsewhere, and remember the answer."""
+        shared = self._call_store("ban_until", key)
         if not isinstance(shared, (int, float)) or isinstance(shared, bool) or shared <= now:
             return False
         shared = min(float(shared), now + self.ban_seconds)   # a store cannot block for longer than ban_seconds
         with self._lock:
-            if ip in self._banned or len(self._banned) < self._ban_max:
-                self._banned[ip] = shared
+            if key in cache or len(cache) < self._ban_max:
+                cache[key] = shared
         return True
 
     # ------------------------------------------------------------------
@@ -511,6 +637,7 @@ class Castle:
                 "client_ip": self.client_ip_mode,
                 "secret_is_ephemeral": self.secret_is_ephemeral,
                 "banned_now": sum(1 for t in self._banned.values() if t > now),
+                "banned_ranges_now": sum(1 for t in self._banned_ranges.values() if t > now),
                 "blocked": self._blocked,
                 "log_lines_not_written": self._log_suppressed_total,
                 "total": dict(self._totals),
@@ -525,6 +652,9 @@ class Castle:
         with self._lock:
             self._log.clear()
             self._banned.clear()
+            self._strikes.clear()
+            self._range_members.clear()
+            self._banned_ranges.clear()
             self._alert_last.clear()
             self._totals = {"door": 0, "bait_key": 0}
             self._by_door.clear()
